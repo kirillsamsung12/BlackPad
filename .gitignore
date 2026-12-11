@@ -1,0 +1,7 @@
+bin/
+obj/
+*.xcodeproj/
+build/
+Payload/
+*.ipa
+.DS_Store

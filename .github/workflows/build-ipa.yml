@@ -1,0 +1,59 @@
+name: Build BlackPad IPA
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-ipa:
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install XcodeGen
+        run: brew install xcodegen
+
+      - name: Generate Xcode project
+        working-directory: ios/BlackPad
+        run: xcodegen generate
+
+      - name: Build unsigned .app
+        working-directory: ios/BlackPad
+        run: |
+          xcodebuild \
+            -project BlackPad.xcodeproj \
+            -scheme BlackPad \
+            -configuration Release \
+            -sdk iphoneos \
+            -derivedDataPath build \
+            CODE_SIGNING_ALLOWED=NO \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGN_IDENTITY="" \
+            build
+
+      - name: Package IPA
+        working-directory: ios/BlackPad
+        run: |
+          mkdir -p Payload
+          cp -r build/Build/Products/Release-iphoneos/BlackPad.app Payload/
+          zip -r ../../BlackPad.ipa Payload
+
+      - name: Upload BlackPad.ipa
+        uses: actions/upload-artifact@v4
+        with:
+          name: BlackPad-ipa
+          path: BlackPad.ipa
+          retention-days: 30
+
+      - name: Publish Release IPA
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: BlackPad IPA
+          make_latest: true
+          files: BlackPad.ipa
