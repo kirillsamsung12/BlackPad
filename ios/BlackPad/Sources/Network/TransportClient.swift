@@ -17,6 +17,7 @@ final class TransportClient {
 
     private let queue = DispatchQueue(label: "com.blackpad.transport", qos: .userInteractive)
     private var udpConnection: NWConnection?
+    private var tcpConnection: NWConnection?
     private var usbListener: NWListener?
     private var usbClient: NWConnection?
     private var discoveryTimer: Timer?
@@ -41,7 +42,7 @@ final class TransportClient {
     var cursorSpeed: Float {
         get {
             let v = UserDefaults.standard.float(forKey: Keys.cursorSpeed)
-            return v > 0 ? v : 1.35
+            return v > 0 ? v : 1.0
         }
         set { UserDefaults.standard.set(newValue, forKey: Keys.cursorSpeed) }
     }
@@ -88,11 +89,7 @@ final class TransportClient {
         queue.async { [weak self] in
             guard let self else { return }
             if let usb = self.usbClient, usb.state == .ready {
-                var framed = Data(capacity: 2 + packet.count)
-                var len = UInt16(packet.count).littleEndian
-                withUnsafeBytes(of: &len) { framed.append(contentsOf: $0) }
-                framed.append(packet)
-                usb.send(content: framed, completion: .idempotent)
+                self.sendLengthPrefixed(packet, over: usb)
                 return
             }
 
@@ -100,6 +97,33 @@ final class TransportClient {
                 udp.send(content: packet, completion: .idempotent)
             }
         }
+    }
+
+    func sendReliable(_ packet: Data) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            if let usb = self.usbClient, usb.state == .ready {
+                self.sendLengthPrefixed(packet, over: usb)
+                return
+            }
+
+            if let tcp = self.tcpConnection, tcp.state == .ready {
+                self.sendLengthPrefixed(packet, over: tcp)
+                return
+            }
+
+            if let udp = self.udpConnection, udp.state == .ready {
+                udp.send(content: packet, completion: .idempotent)
+            }
+        }
+    }
+
+    private func sendLengthPrefixed(_ packet: Data, over connection: NWConnection) {
+        var framed = Data(capacity: 2 + packet.count)
+        var len = UInt16(packet.count).littleEndian
+        withUnsafeBytes(of: &len) { framed.append(contentsOf: $0) }
+        framed.append(packet)
+        connection.send(content: framed, completion: .idempotent)
     }
 
     private func connectUDP(to hostString: String) {
@@ -111,6 +135,7 @@ final class TransportClient {
             guard let port = NWEndpoint.Port(rawValue: Self.dataPort) else { return }
             let params = NWParameters.udp
             params.allowLocalEndpointReuse = true
+            params.serviceClass = .interactiveVoice
 
             let conn = NWConnection(host: host, port: port, using: params)
             conn.stateUpdateHandler = { [weak self] state in
@@ -131,6 +156,26 @@ final class TransportClient {
             }
             conn.start(queue: self.queue)
             self.udpConnection = conn
+        }
+        connectTCP(to: hostString)
+    }
+
+    private func connectTCP(to hostString: String) {
+        queue.async { [weak self] in
+            guard let self else { return }
+            self.tcpConnection?.cancel()
+
+            let host = NWEndpoint.Host(hostString)
+            guard let port = NWEndpoint.Port(rawValue: Self.dataPort) else { return }
+            let tcpOptions = NWProtocolTCP.Options()
+            tcpOptions.noDelay = true
+            let params = NWParameters(tls: nil, tcp: tcpOptions)
+            params.allowLocalEndpointReuse = true
+            params.serviceClass = .interactiveVoice
+
+            let conn = NWConnection(host: host, port: port, using: params)
+            conn.start(queue: self.queue)
+            self.tcpConnection = conn
         }
     }
 

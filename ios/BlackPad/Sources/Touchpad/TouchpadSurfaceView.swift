@@ -3,6 +3,12 @@ import UIKit
 final class TouchpadSurfaceView: UIView {
     var onToggleKeyboard: (() -> Void)?
 
+    private enum TwoFingerMode {
+        case undecided
+        case scroll
+        case pinch
+    }
+
     private struct TouchRecord {
         let startPoint: CGPoint
         var lastPoint: CGPoint
@@ -10,13 +16,22 @@ final class TouchpadSurfaceView: UIView {
     }
 
     private var activeTouches: [ObjectIdentifier: TouchRecord] = [:]
+    private var ignoredTouches: Set<ObjectIdentifier> = []
     private var maxFingerCountInSession = 0
     private var sessionMovedTooFar = false
     private var gestureTriggeredInSession = false
+    private var wasMultiFingerSession = false
+    private var pointerActivated = false
+
+    // Position-space isotropic 1-Euro filter state for 1-finger cursor
+    private var filteredPos = CGPoint.zero
+    private var lastSampleTime: CFTimeInterval = 0
+    private var smoothedSpeed: CGFloat = 0
 
     private var lastTapEndTime: CFTimeInterval = 0
     private var isDragging = false
 
+    private var twoFingerMode: TwoFingerMode = .undecided
     private var initialPinchDistance: CGFloat?
     private var scrollVelocity = CGPoint.zero
     private var displayLink: CADisplayLink?
@@ -39,25 +54,48 @@ final class TouchpadSurfaceView: UIView {
         let now = CACurrentMediaTime()
 
         if activeTouches.isEmpty {
+            ignoredTouches.removeAll()
             maxFingerCountInSession = 0
             sessionMovedTooFar = false
             gestureTriggeredInSession = false
+            wasMultiFingerSession = false
+            pointerActivated = false
+            twoFingerMode = .undecided
             initialPinchDistance = nil
+            smoothedSpeed = 0
 
-            if touches.count == 1 && (now - lastTapEndTime) < 0.25 {
-                isDragging = true
-                TransportClient.shared.send(PacketBuilder.mouseButton(.left, action: .down))
+            if touches.count == 1, let first = touches.first, !isPalmOrEdgeTouch(first, isSecondary: false) {
+                if (now - lastTapEndTime) < 0.25 {
+                    isDragging = true
+                    TransportClient.shared.sendReliable(PacketBuilder.mouseButton(.left, action: .down))
+                }
             }
         }
 
         for touch in touches {
-            let pt = touch.location(in: self)
-            activeTouches[ObjectIdentifier(touch)] = TouchRecord(startPoint: pt, lastPoint: pt, startTime: now)
+            let key = ObjectIdentifier(touch)
+            let isSecondary = !activeTouches.isEmpty
+            if isPalmOrEdgeTouch(touch, isSecondary: isSecondary) {
+                ignoredTouches.insert(key)
+                continue
+            }
+
+            let pt = touch.preciseLocation(in: self)
+            activeTouches[key] = TouchRecord(startPoint: pt, lastPoint: pt, startTime: now)
+
+            if activeTouches.count == 1 {
+                filteredPos = pt
+                lastSampleTime = touch.timestamp
+            }
         }
 
         maxFingerCountInSession = max(maxFingerCountInSession, activeTouches.count)
+        if activeTouches.count >= 2 {
+            wasMultiFingerSession = true
+        }
 
         if activeTouches.count == 2 {
+            twoFingerMode = .undecided
             initialPinchDistance = twoFingerDistance()
         }
     }
@@ -66,72 +104,146 @@ final class TouchpadSurfaceView: UIView {
         let count = activeTouches.count
         guard count > 0 else { return }
 
-        if count == 1, let touch = touches.first {
+        if count == 1 && !wasMultiFingerSession, let touch = touches.first {
             let key = ObjectIdentifier(touch)
-            guard var record = activeTouches[key] else { return }
+            guard !ignoredTouches.contains(key), var record = activeTouches[key] else { return }
 
             let samples = event?.coalescedTouches(for: touch) ?? [touch]
-            var totalDx: CGFloat = 0
-            var totalDy: CGFloat = 0
+            var sendDx: CGFloat = 0
+            var sendDy: CGFloat = 0
 
             for sample in samples {
-                let pt = sample.location(in: self)
-                totalDx += pt.x - record.lastPoint.x
-                totalDy += pt.y - record.lastPoint.y
-                record.lastPoint = pt
+                let rawPos = sample.preciseLocation(in: self)
+                let rawDx = rawPos.x - record.lastPoint.x
+                let rawDy = rawPos.y - record.lastPoint.y
+                record.lastPoint = rawPos
+
+                let dt: CGFloat
+                if sample.timestamp > lastSampleTime {
+                    dt = CGFloat(min(max(sample.timestamp - lastSampleTime, 0.004), 0.05))
+                } else {
+                    dt = 1.0 / 120.0
+                }
+                lastSampleTime = sample.timestamp
+
+                let instSpeed = hypot(rawDx, rawDy) / dt
+                smoothedSpeed = smoothedSpeed * 0.65 + instSpeed * 0.35
+
+                // Isotropic 1-Euro filter in position space (identical alpha for X and Y preserves exact 360° angle)
+                let cutoff = 18.0 + 0.35 * smoothedSpeed
+                let tau = 1.0 / (2.0 * .pi * cutoff)
+                let alpha = 1.0 / (1.0 + tau / dt)
+
+                let nextX = filteredPos.x + alpha * (rawPos.x - filteredPos.x)
+                let nextY = filteredPos.y + alpha * (rawPos.y - filteredPos.y)
+                let fdx = nextX - filteredPos.x
+                let fdy = nextY - filteredPos.y
+                filteredPos = CGPoint(x: nextX, y: nextY)
+
+                if !pointerActivated {
+                    if hypot(rawPos.x - record.startPoint.x, rawPos.y - record.startPoint.y) < 1.5 {
+                        continue
+                    }
+                    pointerActivated = true
+                }
+
+                let gain = pointerGain(forSpeed: smoothedSpeed) * CGFloat(TransportClient.shared.cursorSpeed)
+                sendDx += fdx * gain
+                sendDy += fdy * gain
             }
 
-            if hypot(record.lastPoint.x - record.startPoint.x, record.lastPoint.y - record.startPoint.y) > 8 {
+            if hypot(record.lastPoint.x - record.startPoint.x, record.lastPoint.y - record.startPoint.y) > 10 {
                 sessionMovedTooFar = true
             }
             activeTouches[key] = record
 
-            let speed = hypot(totalDx, totalDy)
-            let accel = 1.0 + min(speed / 18.0, 1.8)
-            let scale = CGFloat(TransportClient.shared.cursorSpeed) * accel
-            TransportClient.shared.send(PacketBuilder.mouseMove(dx: Float(totalDx * scale), dy: Float(totalDy * scale)))
+            if pointerActivated && (abs(sendDx) > 0.001 || abs(sendDy) > 0.001) {
+                TransportClient.shared.send(PacketBuilder.mouseMove(dx: Float(sendDx), dy: Float(sendDy)))
+            }
+            return
+        }
+
+        if count == 1 && wasMultiFingerSession {
+            for touch in touches {
+                let key = ObjectIdentifier(touch)
+                if var rec = activeTouches[key] {
+                    rec.lastPoint = touch.preciseLocation(in: self)
+                    activeTouches[key] = rec
+                }
+            }
             return
         }
 
         var sumDx: CGFloat = 0
         var sumDy: CGFloat = 0
         var movedCount = 0
+        var deltas: [CGPoint] = []
 
         for touch in touches {
             let key = ObjectIdentifier(touch)
-            guard var record = activeTouches[key] else { continue }
-            let pt = touch.location(in: self)
-            sumDx += pt.x - record.lastPoint.x
-            sumDy += pt.y - record.lastPoint.y
+            guard !ignoredTouches.contains(key), var record = activeTouches[key] else { continue }
+            let pt = touch.preciseLocation(in: self)
+            let dx = pt.x - record.lastPoint.x
+            let dy = pt.y - record.lastPoint.y
+            sumDx += dx
+            sumDy += dy
+            deltas.append(CGPoint(x: dx, y: dy))
             record.lastPoint = pt
             activeTouches[key] = record
             movedCount += 1
 
-            if hypot(pt.x - record.startPoint.x, pt.y - record.startPoint.y) > 12 {
+            let driftThreshold: CGFloat = count == 2 ? 14 : 24
+            if hypot(pt.x - record.startPoint.x, pt.y - record.startPoint.y) > driftThreshold {
                 sessionMovedTooFar = true
             }
         }
 
         guard movedCount > 0 else { return }
-        let avgDx = sumDx / CGFloat(movedCount)
-        let avgDy = sumDy / CGFloat(movedCount)
+        var avgDx = sumDx / CGFloat(movedCount)
+        var avgDy = sumDy / CGFloat(movedCount)
 
         if count == 2 {
-            if let startDist = initialPinchDistance, let currentDist = twoFingerDistance() {
-                let distDelta = currentDist - startDist
-                if abs(distDelta) > 16 {
-                    initialPinchDistance = currentDist
-                    TransportClient.shared.send(PacketBuilder.pinchZoom(delta: Float(distDelta * 0.04)))
-                    return
+            if twoFingerMode == .undecided {
+                if let startDist = initialPinchDistance, let currentDist = twoFingerDistance() {
+                    let distDelta = abs(currentDist - startDist)
+                    let opposing = deltas.count == 2 && (deltas[0].x * deltas[1].x + deltas[0].y * deltas[1].y) < -0.5
+                    if opposing && distDelta > 14 {
+                        twoFingerMode = .pinch
+                    } else if hypot(avgDx, avgDy) > 3.5 {
+                        twoFingerMode = .scroll
+                    }
                 }
             }
 
-            let sign: CGFloat = TransportClient.shared.naturalScroll ? 1.0 : -1.0
-            let s = CGFloat(TransportClient.shared.scrollSpeed) * sign
-            let sx = Float(avgDx * s)
-            let sy = Float(avgDy * s)
-            scrollVelocity = CGPoint(x: avgDx * s, y: avgDy * s)
-            TransportClient.shared.send(PacketBuilder.scroll(dx: sx, dy: sy))
+            if twoFingerMode == .pinch {
+                if let startDist = initialPinchDistance, let currentDist = twoFingerDistance() {
+                    let distDelta = currentDist - startDist
+                    if abs(distDelta) > 4 {
+                        initialPinchDistance = currentDist
+                        TransportClient.shared.send(PacketBuilder.pinchZoom(delta: Float(distDelta * 0.045)))
+                    }
+                }
+                return
+            }
+
+            if twoFingerMode == .scroll || twoFingerMode == .undecided {
+                // Soft axis stabilization for straight scrolls while keeping full diagonal freedom
+                if abs(avgDy) > 2.8 * abs(avgDx) {
+                    avgDx *= 0.15
+                } else if abs(avgDx) > 2.8 * abs(avgDy) {
+                    avgDy *= 0.15
+                }
+
+                let sign: CGFloat = TransportClient.shared.naturalScroll ? 1.0 : -1.0
+                let s = CGFloat(TransportClient.shared.scrollSpeed) * sign
+                let vx = avgDx * s
+                let vy = avgDy * s
+                scrollVelocity = CGPoint(
+                    x: scrollVelocity.x * 0.55 + vx * 0.45,
+                    y: scrollVelocity.y * 0.55 + vy * 0.45
+                )
+                TransportClient.shared.send(PacketBuilder.scroll(dx: Float(vx), dy: Float(vy)))
+            }
         } else if (count == 3 || count == 4), !gestureTriggeredInSession {
             if let avgDisp = averageDisplacementFromStart() {
                 let threshold: CGFloat = 44
@@ -142,14 +254,14 @@ final class TouchpadSurfaceView: UIView {
                     if count == 3 {
                         if abs(avgDisp.y) >= abs(avgDisp.x) {
                             let id: PacketBuilder.GestureID = avgDisp.y < 0 ? .swipeUp3 : .swipeDown3
-                            TransportClient.shared.send(PacketBuilder.gesture(id))
+                            TransportClient.shared.sendReliable(PacketBuilder.gesture(id))
                         } else {
                             let id: PacketBuilder.GestureID = avgDisp.x < 0 ? .swipeLeft3 : .swipeRight3
-                            TransportClient.shared.send(PacketBuilder.gesture(id))
+                            TransportClient.shared.sendReliable(PacketBuilder.gesture(id))
                         }
                     } else if count == 4 && abs(avgDisp.x) > abs(avgDisp.y) {
                         let id: PacketBuilder.GestureID = avgDisp.x < 0 ? .swipeLeft4 : .swipeRight4
-                        TransportClient.shared.send(PacketBuilder.gesture(id))
+                        TransportClient.shared.sendReliable(PacketBuilder.gesture(id))
                     }
                 }
             }
@@ -168,7 +280,9 @@ final class TouchpadSurfaceView: UIView {
         let now = CACurrentMediaTime()
         var minStartTime = now
         for touch in touches {
-            if let rec = activeTouches.removeValue(forKey: ObjectIdentifier(touch)) {
+            let key = ObjectIdentifier(touch)
+            ignoredTouches.remove(key)
+            if let rec = activeTouches.removeValue(forKey: key) {
                 minStartTime = min(minStartTime, rec.startTime)
             }
         }
@@ -176,28 +290,55 @@ final class TouchpadSurfaceView: UIView {
         if activeTouches.isEmpty {
             if isDragging {
                 isDragging = false
-                TransportClient.shared.send(PacketBuilder.mouseButton(.left, action: .up))
+                TransportClient.shared.sendReliable(PacketBuilder.mouseButton(.left, action: .up))
                 return
             }
 
-            if !cancelled && !sessionMovedTooFar && !gestureTriggeredInSession && (now - minStartTime) < 0.25 {
+            if !cancelled && !sessionMovedTooFar && !gestureTriggeredInSession && (now - minStartTime) < 0.28 {
                 switch maxFingerCountInSession {
                 case 1:
                     lastTapEndTime = now
-                    TransportClient.shared.send(PacketBuilder.mouseButton(.left, action: .click))
+                    TransportClient.shared.sendReliable(PacketBuilder.mouseButton(.left, action: .click))
                 case 2:
-                    TransportClient.shared.send(PacketBuilder.mouseButton(.right, action: .click))
+                    TransportClient.shared.sendReliable(PacketBuilder.mouseButton(.right, action: .click))
                 case 3:
-                    TransportClient.shared.send(PacketBuilder.gesture(.tap3))
+                    TransportClient.shared.sendReliable(PacketBuilder.gesture(.tap3))
                 case 4:
                     haptic.impactOccurred()
                     onToggleKeyboard?()
                 default:
                     break
                 }
-            } else if maxFingerCountInSession == 2 && (abs(scrollVelocity.x) > 1.2 || abs(scrollVelocity.y) > 1.2) {
+            } else if maxFingerCountInSession == 2 && twoFingerMode == .scroll &&
+                        (abs(scrollVelocity.x) > 1.0 || abs(scrollVelocity.y) > 1.0) {
                 startInertia()
             }
+        }
+    }
+
+    private func isPalmOrEdgeTouch(_ touch: UITouch, isSecondary: Bool) -> Bool {
+        if touch.majorRadius > 36 {
+            return true
+        }
+        if isSecondary {
+            let pt = touch.preciseLocation(in: self)
+            if pt.x < 10 || pt.x > bounds.width - 10 {
+                return true
+            }
+        }
+        return false
+    }
+
+    private func pointerGain(forSpeed speed: CGFloat) -> CGFloat {
+        if speed < 45 {
+            return 0.65
+        } else if speed < 350 {
+            let t = (speed - 45) / (350 - 45)
+            let smooth = t * t * (3 - 2 * t)
+            return 0.65 + (1.85 - 0.65) * smooth
+        } else {
+            let extra = min((speed - 350) / 850, 1.0)
+            return 1.85 + 1.75 * sqrt(extra)
         }
     }
 
@@ -236,10 +377,10 @@ final class TouchpadSurfaceView: UIView {
     }
 
     @objc private func stepInertia() {
-        scrollVelocity.x *= 0.90
-        scrollVelocity.y *= 0.90
+        scrollVelocity.x *= 0.92
+        scrollVelocity.y *= 0.92
 
-        if abs(scrollVelocity.x) < 0.15 && abs(scrollVelocity.y) < 0.15 {
+        if abs(scrollVelocity.x) < 0.12 && abs(scrollVelocity.y) < 0.12 {
             stopInertia()
             return
         }

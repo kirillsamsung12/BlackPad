@@ -2,7 +2,7 @@ import UIKit
 
 final class TouchpadViewController: UIViewController {
     private let surfaceView = TouchpadSurfaceView()
-    private let keyboardResponder = HiddenKeyboardResponder()
+    private let typingView = LiveTypingTextView()
 
     private let statusLabel: UILabel = {
         let label = UILabel()
@@ -48,12 +48,16 @@ final class TouchpadViewController: UIViewController {
         }
         view.addSubview(surfaceView)
 
-        keyboardResponder.frame = CGRect(x: 0, y: 0, width: 1, height: 1)
-        keyboardResponder.alpha = 0.01
-        view.addSubview(keyboardResponder)
+        typingView.alpha = 0
+        typingView.isHidden = true
+        typingView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(typingView)
 
         view.addSubview(statusLabel)
         setupKeyboardBar()
+
+        let typingHeight = typingView.heightAnchor.constraint(lessThanOrEqualToConstant: 140)
+        typingHeight.priority = .defaultHigh
 
         NSLayoutConstraint.activate([
             surfaceView.topAnchor.constraint(equalTo: view.topAnchor),
@@ -64,8 +68,14 @@ final class TouchpadViewController: UIViewController {
             statusLabel.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
             statusLabel.centerXAnchor.constraint(equalTo: view.centerXAnchor),
 
-            keyboardBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 10),
-            keyboardBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14)
+            keyboardBar.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 8),
+            keyboardBar.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+
+            typingView.topAnchor.constraint(equalTo: keyboardBar.bottomAnchor, constant: 8),
+            typingView.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 14),
+            typingView.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -14),
+            typingView.bottomAnchor.constraint(lessThanOrEqualTo: view.keyboardLayoutGuide.topAnchor, constant: -8),
+            typingHeight
         ])
 
         TransportClient.shared.onStatusChange = { [weak self] text in
@@ -77,8 +87,10 @@ final class TouchpadViewController: UIViewController {
 
     private func setupKeyboardBar() {
         let settingsBtn = makePillButton(title: "Настройки", action: #selector(openSettings))
+        let clearBtn = makePillButton(title: "Очистить", action: #selector(clearTypingPreview))
         let hideBtn = makePillButton(title: "Скрыть", action: #selector(hideKeyboard))
         keyboardBar.addArrangedSubview(settingsBtn)
+        keyboardBar.addArrangedSubview(clearBtn)
         keyboardBar.addArrangedSubview(hideBtn)
         view.addSubview(keyboardBar)
     }
@@ -124,21 +136,30 @@ final class TouchpadViewController: UIViewController {
     private func showKeyboard() {
         isKeyboardVisible = true
         setNeedsUpdateOfSupportedInterfaceOrientations()
-        keyboardResponder.becomeFirstResponder()
+        typingView.clearPreviewOnly()
+        typingView.isHidden = false
         keyboardBar.isHidden = false
+        typingView.becomeFirstResponder()
         UIView.animate(withDuration: 0.2) {
             self.keyboardBar.alpha = 1
+            self.typingView.alpha = 1
         }
+    }
+
+    @objc private func clearTypingPreview() {
+        typingView.clearPreviewOnly()
     }
 
     @objc private func hideKeyboard() {
         isKeyboardVisible = false
-        keyboardResponder.resignFirstResponder()
+        typingView.resignFirstResponder()
         forceLandscapeIfNeeded()
         UIView.animate(withDuration: 0.2, animations: {
             self.keyboardBar.alpha = 0
+            self.typingView.alpha = 0
         }, completion: { _ in
             self.keyboardBar.isHidden = true
+            self.typingView.isHidden = true
         })
     }
 

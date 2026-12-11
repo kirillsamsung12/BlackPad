@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 
 namespace BlackPadServer;
@@ -10,6 +11,8 @@ public sealed class NativeInput
     private float _scrollAccX;
     private float _scrollAccY;
     private float _zoomAcc;
+    private long _lastMoveTicks;
+    private long _lastScrollTicks;
 
     private const uint INPUT_MOUSE = 0;
     private const uint INPUT_KEYBOARD = 1;
@@ -90,12 +93,20 @@ public sealed class NativeInput
     public void MoveMouse(float dx, float dy)
     {
         int ix, iy;
+        long now = Stopwatch.GetTimestamp();
         lock (_lock)
         {
+            if (_lastMoveTicks != 0 && Stopwatch.GetElapsedTime(_lastMoveTicks, now).TotalMilliseconds > 150)
+            {
+                _moveAccX = 0;
+                _moveAccY = 0;
+            }
+            _lastMoveTicks = now;
+
             _moveAccX += dx;
             _moveAccY += dy;
-            ix = (int)MathF.Truncate(_moveAccX);
-            iy = (int)MathF.Truncate(_moveAccY);
+            ix = (int)MathF.Round(_moveAccX, MidpointRounding.AwayFromZero);
+            iy = (int)MathF.Round(_moveAccY, MidpointRounding.AwayFromZero);
             _moveAccX -= ix;
             _moveAccY -= iy;
         }
@@ -154,12 +165,20 @@ public sealed class NativeInput
     public void Scroll(float dx, float dy)
     {
         int ix, iy;
+        long now = Stopwatch.GetTimestamp();
         lock (_lock)
         {
-            _scrollAccX += dx * 20f;
-            _scrollAccY += dy * 20f;
-            ix = (int)MathF.Truncate(_scrollAccX);
-            iy = (int)MathF.Truncate(_scrollAccY);
+            if (_lastScrollTicks != 0 && Stopwatch.GetElapsedTime(_lastScrollTicks, now).TotalMilliseconds > 200)
+            {
+                _scrollAccX = 0;
+                _scrollAccY = 0;
+            }
+            _lastScrollTicks = now;
+
+            _scrollAccX += dx * 18f;
+            _scrollAccY += dy * 18f;
+            ix = (int)MathF.Round(_scrollAccX, MidpointRounding.AwayFromZero);
+            iy = (int)MathF.Round(_scrollAccY, MidpointRounding.AwayFromZero);
             _scrollAccX -= ix;
             _scrollAccY -= iy;
         }
@@ -318,8 +337,13 @@ public sealed class NativeInput
 
         if (inputs.Count > 0)
         {
-            var arr = inputs.ToArray();
-            SendInput((uint)arr.Length, arr, InputSize);
+            const int chunkSize = 64;
+            for (int offset = 0; offset < inputs.Count; offset += chunkSize)
+            {
+                int count = Math.Min(chunkSize, inputs.Count - offset);
+                var chunk = inputs.GetRange(offset, count).ToArray();
+                SendInput((uint)chunk.Length, chunk, InputSize);
+            }
         }
     }
 

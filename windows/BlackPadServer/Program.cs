@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Net.Sockets;
 
 namespace BlackPadServer;
@@ -28,7 +29,7 @@ internal sealed class TrayAppContext : ApplicationContext
     private readonly UsbMuxBridge _usbBridge;
     private readonly SynchronizationContext _uiContext;
 
-    private float _sensitivity = 1.35f;
+    private float _sensitivity = 1.0f;
     private bool _macStyleGestures = true;
     private string _lastSource = "Ожидание iPhone...";
     private DateTime _lastPacketUtc = DateTime.MinValue;
@@ -48,7 +49,7 @@ internal sealed class TrayAppContext : ApplicationContext
         _winPresetItem.Click += (_, _) => SetGesturePreset(false);
 
         var sensitivityMenu = new ToolStripMenuItem("Чувствительность");
-        foreach (float val in new[] { 0.75f, 1.0f, 1.35f, 1.8f, 2.4f })
+        foreach (float val in new[] { 0.6f, 0.8f, 1.0f, 1.35f, 1.8f })
         {
             float captured = val;
             var item = new ToolStripMenuItem($"{val:0.##}x") { Checked = Math.Abs(val - _sensitivity) < 0.01f };
@@ -124,6 +125,43 @@ internal sealed class TrayAppContext : ApplicationContext
 
     private static string GetLocalIPv4()
     {
+        try
+        {
+            string? fallback = null;
+            foreach (var ni in NetworkInterface.GetAllNetworkInterfaces())
+            {
+                if (ni.OperationalStatus != OperationalStatus.Up)
+                    continue;
+                if (ni.NetworkInterfaceType == NetworkInterfaceType.Loopback ||
+                    ni.NetworkInterfaceType == NetworkInterfaceType.Tunnel)
+                    continue;
+
+                string name = ni.Name + " " + ni.Description;
+                if (name.Contains("tun", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("tap", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("wireguard", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("tailscale", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("vethernet", StringComparison.OrdinalIgnoreCase) ||
+                    name.Contains("virtual", StringComparison.OrdinalIgnoreCase))
+                    continue;
+
+                foreach (var ua in ni.GetIPProperties().UnicastAddresses)
+                {
+                    if (ua.Address.AddressFamily != AddressFamily.InterNetwork)
+                        continue;
+                    string ip = ua.Address.ToString();
+                    if (ip.StartsWith("169.254.", StringComparison.Ordinal))
+                        continue;
+                    if (ip.StartsWith("192.168.", StringComparison.Ordinal) || ip.StartsWith("10.", StringComparison.Ordinal))
+                        return ip;
+                    fallback ??= ip;
+                }
+            }
+            if (fallback is not null)
+                return fallback;
+        }
+        catch { }
+
         try
         {
             using var socket = new Socket(AddressFamily.InterNetwork, SocketType.Dgram, 0);

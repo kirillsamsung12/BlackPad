@@ -44,8 +44,8 @@ final class SettingsViewController: UIViewController {
         bgSwitch.isOn = t.darkGrayBackground
         naturalScrollSwitch.isOn = t.naturalScroll
 
-        cursorSlider.minimumValue = 0.5
-        cursorSlider.maximumValue = 3.0
+        cursorSlider.minimumValue = 0.4
+        cursorSlider.maximumValue = 2.5
         cursorSlider.value = t.cursorSpeed
 
         scrollSlider.minimumValue = 0.4
