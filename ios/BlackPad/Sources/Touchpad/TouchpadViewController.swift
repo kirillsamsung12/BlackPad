@@ -83,7 +83,7 @@ final class TouchpadViewController: UIViewController {
         config.baseForegroundColor = UIColor(white: 0.9, alpha: 1.0)
         config.cornerStyle = .capsule
         config.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12)
-        config.titleTextAttributesTransformer = AttributeContainerTransformer { incoming in
+        config.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
             var out = incoming
             out.font = UIFont.systemFont(ofSize: 13, weight: .medium)
             return out
