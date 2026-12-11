@@ -29,7 +29,14 @@ final class TouchpadViewController: UIViewController {
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
     override var preferredScreenEdgesDeferringSystemGestures: UIRectEdge { .all }
-    override var supportedInterfaceOrientations: UIInterfaceOrientationMask { .allButUpsideDown }
+    override var supportedInterfaceOrientations: UIInterfaceOrientationMask {
+        isKeyboardVisible ? .allButUpsideDown : .landscape
+    }
+
+    override func viewDidAppear(_ animated: Bool) {
+        super.viewDidAppear(animated)
+        forceLandscapeIfNeeded()
+    }
 
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -109,8 +116,14 @@ final class TouchpadViewController: UIViewController {
         }
     }
 
+    private func forceLandscapeIfNeeded() {
+        setNeedsUpdateOfSupportedInterfaceOrientations()
+        view.window?.windowScene?.requestGeometryUpdate(.iOS(interfaceOrientations: .landscape)) { _ in }
+    }
+
     private func showKeyboard() {
         isKeyboardVisible = true
+        setNeedsUpdateOfSupportedInterfaceOrientations()
         keyboardResponder.becomeFirstResponder()
         keyboardBar.isHidden = false
         UIView.animate(withDuration: 0.2) {
@@ -121,6 +134,7 @@ final class TouchpadViewController: UIViewController {
     @objc private func hideKeyboard() {
         isKeyboardVisible = false
         keyboardResponder.resignFirstResponder()
+        forceLandscapeIfNeeded()
         UIView.animate(withDuration: 0.2, animations: {
             self.keyboardBar.alpha = 0
         }, completion: { _ in
